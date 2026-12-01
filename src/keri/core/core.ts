@@ -29,7 +29,7 @@ export class Version {
 /**
  * Denotes version 1.0 of a protocol.
  */
-export const Vrsn_1_0 = Object.freeze(new Version());
+export const Vrsn_1_0 = Object.freeze(new Version(1, 0));
 
 /**
  * Types of KERI and ACDC events.
@@ -213,7 +213,7 @@ export function deversify(
             match[4],
             match[5],
         ];
-        if (version.major > 1) {
+        if (version.major != 1) {
             throw new Error(
                 `Incompatible version ${version.major}.${version.minor} with version string = ${versionString}`
             );

@@ -40,6 +40,13 @@ describe('deversify', () => {
         );
     });
 
+    it('should reject a major version of 0', async () => {
+        assert.throws(
+            () => deversify('KERI00JSON00011c_'),
+            'Incompatible version 0.0'
+        );
+    });
+
     it('should keep Vrsn_1_0 frozen', async () => {
         assert.isFrozen(Vrsn_1_0);
     });
