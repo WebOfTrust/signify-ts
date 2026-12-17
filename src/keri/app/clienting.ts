@@ -1,5 +1,6 @@
 import {
     EssrAuthenticator,
+    HttpSigAuthenticator,
     SignedHeaderAuthenticator,
     Authenticator,
 } from '../core/authing.ts';
@@ -44,9 +45,19 @@ class State {
     }
 }
 
+/** How a {@link SignifyClient} authenticates its requests to KERIA. */
 export enum AuthMode {
+    /** The legacy Signify signed-header scheme. The default. */
     SignedHeaders = 'SIGNED_HEADERS',
+    /** Encrypt-Sender-Sign-Receiver: each message sealed to the other side and signed. */
     ESSR = 'ESSR',
+    /**
+     * Canonical RFC 9421 HTTP Message Signatures under the KERI profile:
+     * the query and body are covered, and responses are bound to their
+     * requests. Opt-in until a KERIA release verifies it; the agent must
+     * support it, and a refusal is never retried in legacy mode.
+     */
+    RFC9421 = 'RFC9421',
 }
 
 function jsonBody(data: unknown): string | null {
@@ -224,6 +235,11 @@ export class SignifyClient {
                 this.controller.signer,
                 this.agent.verfer!
             );
+        } else if (this.authMode === AuthMode.RFC9421) {
+            this.authn = new HttpSigAuthenticator(
+                this.controller.signer,
+                this.agent.verfer!
+            );
         } else {
             this.authn = new EssrAuthenticator(
                 this.controller.signer,
@@ -252,11 +268,14 @@ export class SignifyClient {
         }
 
         const headers = new Headers();
-        headers.set(HEADER_SIG_SENDER, this.controller.pre);
-        headers.set(
-            HEADER_SIG_TIME,
-            new Date().toISOString().replace('Z', '000+00:00')
-        );
+        // Canonical mode carries the AID in keyid and the time in created.
+        if (!(this.authn instanceof HttpSigAuthenticator)) {
+            headers.set(HEADER_SIG_SENDER, this.controller.pre);
+            headers.set(
+                HEADER_SIG_TIME,
+                new Date().toISOString().replace('Z', '000+00:00')
+            );
+        }
 
         if (extraHeaders) {
             extraHeaders.forEach((value, key) => {
@@ -318,7 +337,6 @@ export class SignifyClient {
     ): Promise<Request> {
         const hab = await this.identifiers().get(aidName);
         const keeper = this.manager!.get(hab);
-
         const authenticator = new SignedHeaderAuthenticator(
             keeper.signers[0],
             keeper.signers[0].verfer
