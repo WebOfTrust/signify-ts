@@ -16,7 +16,7 @@
  * only recognizes a legacy response ({@link detectMode}), to refuse it as the
  * answer to a canonical request.
  */
-
+import libsodium from 'libsodium-wrappers-sumo';
 import { ed25519 } from '@noble/curves/ed25519';
 import {
     ByteSequence,
@@ -26,8 +26,11 @@ import {
     isByteSequence,
     isInnerList,
     parseDictionary,
+    serializeDictionary,
     serializeItem,
 } from 'structured-headers';
+import { fromByteArray } from 'base64-js';
+import { Signer } from './signer.ts';
 import { Verfer } from './verfer.ts';
 import { MtrDex } from './matter.ts';
 import { b } from './core.ts';
@@ -48,11 +51,13 @@ import {
     byteSequenceBytes,
     normalizeComponent,
     componentIdentity,
+    contentDigest,
     isAbsoluteUrl,
     isHeadersLike,
     matchContentDigest,
     parseContentDigest,
     signatureBase,
+    signatureParameters,
 } from './httpsig.ts';
 
 /**
@@ -119,6 +124,24 @@ function refuse(code: HttpSigCode, message: string): never {
 /** Canonical mode is this profile; legacy is the scheme deployed before it. */
 export type HttpSigMode = 'canonical' | 'legacy';
 
+/** The minimum covered set of a request (profile §3). */
+export const HTTPSIG_REQUEST_MINIMUM: readonly string[] = [
+    '@method',
+    '@path',
+    '@query',
+];
+
+/**
+ * What a signer covers by default: the minimum set plus `@authority`
+ * (profile §3), and `content-digest` when there is a body.
+ */
+export const HTTPSIG_REQUEST_DEFAULT: readonly string[] = [
+    '@method',
+    '@authority',
+    '@path',
+    '@query',
+];
+
 /**
  * The freshness window a client applies to responses (profile §6). Both
  * fields are optional; a value that is not a positive integer is a caller
@@ -184,6 +207,51 @@ export interface HttpSigVerified {
     base: string;
 }
 
+/** The header fields a signer adds to a message. */
+export interface HttpSigSignedFields {
+    'Content-Digest'?: string;
+    'Signature-Input': string;
+    Signature: string;
+}
+
+/** Arguments to {@link signRequest}. */
+export interface HttpSigSignRequestArgs {
+    /** The method exactly as it will go on the wire. */
+    method: string;
+    /**
+     * The absolute target URL, exactly as it will be sent: `@path` and
+     * `@query` are taken from it unnormalized (profile §2). `fetch()` sends
+     * the WHATWG serialization, so for a request that `fetch()` will send,
+     * pass `new URL(url).href` here and to `fetch()`, or a `Request`'s `url`.
+     */
+    url: string;
+    /** The request's headers. A covered field must be among them. */
+    headers?: HttpSigHeaders;
+    /** The content exactly as it will be sent; `null` or empty for none. */
+    body?: Uint8Array | string | null;
+    /** An Ed25519 signer. */
+    signer: Signer;
+    /** The signer's AID, qb64 (profile §7, R1). */
+    keyid: string;
+    /** Signature label. Default `signify`. */
+    label?: string;
+    /**
+     * Covered components. Default {@link HTTPSIG_REQUEST_DEFAULT}, plus
+     * `content-digest` when the body is non-empty.
+     */
+    components?: ComponentIdentifier[];
+    /** The `created` parameter, in seconds since the epoch. Default now. */
+    created?: number;
+    /** The optional `expires` parameter, in seconds since the epoch. */
+    expires?: number;
+    /** Default: 128 random bits, base64url. `null` omits the nonce. */
+    nonce?: string | null;
+    /** Default `ed25519`. `null` omits the parameter; anything else is refused. */
+    alg?: string | null;
+    /** The optional `tag` parameter (RFC 9421 §2.3). */
+    tag?: string;
+}
+
 /** Arguments to {@link verifyResponse}. */
 export interface HttpSigVerifyResponseArgs {
     /** The response's status code, covered as `@status`. */
@@ -211,6 +279,8 @@ export interface HttpSigVerifyResponseArgs {
 const SIGNATURE = 'signature';
 const SIGNATURE_INPUT = 'signature-input';
 const CONTENT_DIGEST = 'content-digest';
+/** The label the legacy scheme already used, so both modes name it alike. */
+const DEFAULT_LABEL = 'signify';
 const ED25519 = 'ed25519';
 /** The profile §6 freshness window: maxAge seconds, plus skew either way. */
 const DEFAULT_MAX_AGE = 300;
@@ -373,6 +443,18 @@ function nowSeconds(now: HttpSigClock | undefined): number {
 
 function identities(items: Item[]): Set<string> {
     return new Set(items.map(componentIdentity));
+}
+
+/** So that the signer refuses a bad component with a profile code. */
+function normalizeOrRefuse(component: ComponentIdentifier): Item {
+    try {
+        return normalizeComponent(component);
+    } catch (e) {
+        if (e instanceof HttpSigError && e.code !== undefined) {
+            refuse(e.code as HttpSigCode, e.message);
+        }
+        throw e;
+    }
 }
 
 /**
@@ -1016,4 +1098,76 @@ export async function verifyResponse(
     }
     if (digests !== undefined) compareDigest(digests, args.body);
     return verified;
+}
+
+/**
+ * Sign a request in canonical mode. Returns the fields to add to the
+ * request: `Content-Digest` when a body is covered, `Signature-Input` and
+ * `Signature`. `Signify-Resource` and `Signify-Timestamp` are not used.
+ *
+ * The default covered set is `@method @authority @path @query`, plus
+ * `content-digest` when the body is non-empty. Refuses `uncovered-body` for
+ * a non-empty body without `content-digest`, `insufficient-coverage` when
+ * the profile's request minimum set is not covered, and
+ * `unsupported-algorithm` for an `alg` or a signer that is not Ed25519.
+ */
+export function signRequest(args: HttpSigSignRequestArgs): HttpSigSignedFields {
+    const headers = new Headers(toHeaders(args.headers));
+    const body = bodyBytes(args.body);
+    const components =
+        args.components ??
+        (body.length > 0
+            ? [...HTTPSIG_REQUEST_DEFAULT, CONTENT_DIGEST]
+            : [...HTTPSIG_REQUEST_DEFAULT]);
+    const items = components.map(normalizeOrRefuse);
+    checkComponents(items, 'request');
+    const covered = identities(items);
+    const digestId = componentIdentity(normalizeComponent(CONTENT_DIGEST));
+    if (body.length > 0 && !covered.has(digestId)) {
+        refuse(
+            'uncovered-body',
+            'A non-empty body must be covered by content-digest.'
+        );
+    }
+    checkCoverage(items, HTTPSIG_REQUEST_MINIMUM);
+
+    const alg = args.alg === undefined ? ED25519 : args.alg;
+    if (alg !== null && alg !== ED25519) {
+        refuse('unsupported-algorithm', `alg "${alg}" is not supported.`);
+    }
+    if (args.signer.code !== MtrDex.Ed25519_Seed) {
+        refuse('unsupported-algorithm', 'The signer is not Ed25519.');
+    }
+    const nonce =
+        args.nonce === undefined
+            ? encodeBase64Url(libsodium.randombytes_buf(16))
+            : args.nonce;
+    const params = signatureParameters({
+        created: args.created ?? Math.floor(Date.now() / 1000),
+        expires: args.expires,
+        nonce: nonce ?? undefined,
+        alg: alg ?? undefined,
+        keyid: args.keyid,
+        tag: args.tag,
+    });
+
+    const fields: Partial<HttpSigSignedFields> = {};
+    if (covered.has(digestId)) {
+        fields['Content-Digest'] = contentDigest(body);
+        headers.set(CONTENT_DIGEST, fields['Content-Digest']);
+    }
+    const base = buildBase(items, params, {
+        method: args.method,
+        url: args.url,
+        headers,
+    });
+    const raw = args.signer.sign(b(base)).raw;
+    const label = args.label ?? DEFAULT_LABEL;
+    fields['Signature-Input'] = serializeDictionary(
+        new Map([[label, [items, params]]])
+    );
+    fields.Signature = serializeDictionary(
+        new Map([[label, [new ByteSequence(fromByteArray(raw)), new Map()]]])
+    );
+    return fields as HttpSigSignedFields;
 }

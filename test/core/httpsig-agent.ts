@@ -5,8 +5,14 @@
  * with nothing but the RFC 9421 signature base and a key, so that a test of
  * the client never trusts the client's own code to judge its output.
  */
-import { ByteSequence, serializeDictionary } from 'structured-headers';
-import { fromByteArray } from 'base64-js';
+import {
+    ByteSequence,
+    Item,
+    Parameters,
+    parseDictionary,
+    serializeDictionary,
+} from 'structured-headers';
+import { fromByteArray, toByteArray } from 'base64-js';
 import {
     ComponentIdentifier,
     normalizeComponent,
@@ -16,6 +22,7 @@ import {
 } from '../../src/keri/core/httpsig.ts';
 import { b } from '../../src/keri/core/core.ts';
 import { Signer } from '../../src/keri/core/signer.ts';
+import { Verfer } from '../../src/keri/core/verfer.ts';
 
 /** A request as the agent received it, with the content it carried. */
 export interface ReceivedRequest {
@@ -23,6 +30,43 @@ export interface ReceivedRequest {
     url: string;
     headers: Headers;
     body: Uint8Array | string | null;
+}
+
+/**
+ * Verify a client's canonical request signature under `verfer`: rebuild the
+ * signature base from the covered components the request names and check the
+ * Ed25519 signature over it. Returns the covered component names, the
+ * signature parameters and the base; throws when the request is unsigned or
+ * the signature does not verify.
+ */
+export function checkRequest(
+    request: ReceivedRequest,
+    verfer: Verfer
+): { components: string[]; params: Parameters; base: string } {
+    const input = request.headers.get('signature-input');
+    const signature = request.headers.get('signature');
+    if (input === null || signature === null) {
+        throw new Error('The request carries no canonical signature.');
+    }
+    const [[label, member]] = Array.from(parseDictionary(input));
+    const [items, params] = member as [Item[], Parameters];
+    const sig = parseDictionary(signature).get(label) as Item;
+    const base = signatureBase({
+        components: items,
+        params,
+        request: {
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
+        },
+    });
+    // RFC 8941 §4.2.7 tolerates a Byte Sequence without its = padding.
+    const b64 = (sig[0] as ByteSequence).toBase64();
+    const raw = toByteArray(b64.padEnd(Math.ceil(b64.length / 4) * 4, '='));
+    if (!verfer.verify(raw, b(base))) {
+        throw new Error('The request signature does not verify.');
+    }
+    return { components: items.map(([name]) => String(name)), params, base };
 }
 
 /** What the agent signs a response with. */
