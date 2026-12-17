@@ -23,6 +23,14 @@ export * from './keri/core/diger.ts';
 export * from './keri/core/encrypter.ts';
 export * from './keri/core/eventing.ts';
 export * from './keri/core/httping.ts';
+// The KERI profile of RFC 9421. HttpSigAuthenticator is exported with the
+// other authenticators; these are what its callers need beside it: the
+// refusal a canonical exchange throws, its codes, and the freshness policy.
+export {
+    HTTPSIG_REFUSAL_CODES,
+    HttpSigRefusal,
+} from './keri/core/httpsigning.ts';
+export type { HttpSigCode, HttpSigPolicy } from './keri/core/httpsigning.ts';
 export * from './keri/core/indexer.ts';
 export * from './keri/core/keeping.ts';
 export * from './keri/core/kering.ts';
