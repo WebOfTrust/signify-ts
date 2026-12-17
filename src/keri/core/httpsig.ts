@@ -1,5 +1,6 @@
 /**
- * RFC 9421 (HTTP Message Signatures) signature base.
+ * RFC 9421 (HTTP Message Signatures) signature base, and RFC 9530
+ * Content-Digest helpers.
  *
  * This module builds the canonical signature base of RFC 9421 §2.5 exactly as
  * the RFC specifies it, so that a signature produced here can be checked by
@@ -12,19 +13,26 @@
  * the base is a component the caller believes is covered and is not.
  *
  * @see https://www.rfc-editor.org/rfc/rfc9421.html
+ * @see https://www.rfc-editor.org/rfc/rfc9530.html
  */
 import {
+    BareItem,
+    ByteSequence,
     Item,
     Parameters,
+    isByteSequence,
     isInnerList,
     parseDictionary,
     parseItem,
     serializeInnerList,
     serializeItem,
 } from 'structured-headers';
+import { fromByteArray, toByteArray } from 'base64-js';
+import { sha256 } from '@noble/hashes/sha256';
+import { sha512 } from '@noble/hashes/sha512';
 
 /**
- * Raised for any input the signature base cannot be built from.
+ * Raised for any input the signature base or digest cannot be built from.
  *
  * `code`, when set, is the neutral refusal code of the KERI profile of
  * RFC 9421 (profile §9) that the failure corresponds to, such as
@@ -592,4 +600,125 @@ export function signatureBase(args: SignatureBaseArgs): string {
         fail('The signature base contains non-ASCII characters.');
     }
     return base;
+}
+
+// ---- Content-Digest, RFC 9530 ------------------------------------------
+
+type DigestFn = (data: Uint8Array) => Uint8Array;
+
+/**
+ * Digest algorithms {@link parseContentDigest} recognizes. A Map, since the
+ * algorithm is peer input and a plain object would recognize "constructor".
+ */
+const DIGESTS: ReadonlyMap<string, DigestFn> = new Map([
+    ['sha-256', sha256],
+    ['sha-512', sha512],
+]);
+
+/** Content as bytes: a string is UTF-8, and `null` or `undefined` is none. */
+export function bodyBytes(
+    body: Uint8Array | string | null | undefined
+): Uint8Array {
+    if (body === null || body === undefined) return new Uint8Array();
+    return typeof body === 'string' ? new TextEncoder().encode(body) : body;
+}
+
+/**
+ * The Content-Digest field value for a body (RFC 9530 §2), e.g.
+ * `sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:`.
+ */
+export function contentDigest(
+    body: Uint8Array | string,
+    algorithm: 'sha-256' | 'sha-512' = 'sha-256'
+): string {
+    const fn = DIGESTS.get(algorithm);
+    if (fn === undefined) {
+        fail(`Unsupported Content-Digest algorithm "${algorithm}".`);
+    }
+    return `${algorithm}=:${fromByteArray(fn(bodyBytes(body)))}:`;
+}
+
+/**
+ * The bytes of an RFC 8941 Byte Sequence, or null when its content is not
+ * valid base64. Missing padding is tolerated, as RFC 8941 §4.2.7 asks.
+ */
+export function byteSequenceBytes(value: ByteSequence): Uint8Array | null {
+    const b64 = value.toBase64();
+    try {
+        return toByteArray(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+    } catch {
+        return null;
+    }
+}
+
+/** So that a digest check leaks nothing about where the bytes differ. */
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    return diff === 0;
+}
+
+/**
+ * Parse a Content-Digest field value into the digests this module can check,
+ * keyed by algorithm (RFC 9530). Members of other algorithms are ignored, as
+ * RFC 9530 §2 allows. Throws {@link HttpSigError} with code
+ * `malformed-digest` when the field cannot be parsed, when a recognized
+ * member is not a Byte Sequence, or when no member is recognized, since then
+ * nothing could be verified.
+ */
+export function parseContentDigest(header: string): Map<string, Uint8Array> {
+    let dict;
+    try {
+        dict = parseDictionary(header);
+    } catch (e) {
+        fail(
+            `Content-Digest is not a Dictionary: ${(e as Error).message}`,
+            'malformed-digest'
+        );
+    }
+    const digests = new Map<string, Uint8Array>();
+    for (const [algorithm, member] of dict) {
+        if (!DIGESTS.has(algorithm)) continue;
+        const value: BareItem | undefined = isInnerList(member)
+            ? undefined
+            : member[0];
+        if (value === undefined || !isByteSequence(value)) {
+            fail(
+                `Content-Digest member "${algorithm}" is not a Byte Sequence.`,
+                'malformed-digest'
+            );
+        }
+        const bytes = byteSequenceBytes(value as ByteSequence);
+        if (bytes === null) {
+            fail(
+                `Content-Digest member "${algorithm}" is not valid base64.`,
+                'malformed-digest'
+            );
+        }
+        digests.set(algorithm, bytes);
+    }
+    if (digests.size === 0) {
+        fail(
+            `Content-Digest carries no supported algorithm; supported: ${Array.from(DIGESTS.keys()).join(', ')}.`,
+            'malformed-digest'
+        );
+    }
+    return digests;
+}
+
+/**
+ * Compare digests from {@link parseContentDigest} with a body: true when
+ * every one matches.
+ */
+export function matchContentDigest(
+    digests: Map<string, Uint8Array>,
+    body: Uint8Array | string
+): boolean {
+    const bytes = bodyBytes(body);
+    for (const [algorithm, received] of digests) {
+        if (!constantTimeEqual(received, DIGESTS.get(algorithm)!(bytes)))
+            return false;
+    }
+    return true;
 }
