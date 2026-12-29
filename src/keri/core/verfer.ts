@@ -36,7 +36,9 @@ export class Verfer extends Matter {
             case MtrDex.ECDSA_256r1:
             case MtrDex.ECDSA_256r1N: {
                 const message = typeof ser === 'string' ? b(ser) : ser;
-                return p256.verify(sig, message, this.raw);
+                return p256.verify(sig, message, this.raw, {
+                    prehash: true,
+                });
             }
             default:
                 throw new Error(
