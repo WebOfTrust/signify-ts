@@ -3,7 +3,7 @@ import libsodium from 'libsodium-wrappers-sumo';
 import { assert, describe, it, expect, beforeAll } from 'vitest';
 import { Verfer } from '../../src/keri/core/verfer.ts';
 import { p256 } from '@noble/curves/p256';
-import { b } from 'signify-ts';
+import { Cigar } from '../../src/keri/core/cigar.ts';
 
 beforeAll(async () => {
     await libsodium.ready;
@@ -85,20 +85,13 @@ describe('Verfer', () => {
 
             const ser = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
-            const sig = p256.sign(b(ser), privateKey).toCompactRawBytes();
-
-            assert.deepEqual(
-                sig,
-                new Uint8Array([
-                    56, 81, 180, 93, 192, 44, 174, 128, 161, 173, 226, 227, 149,
-                    26, 203, 255, 36, 189, 144, 110, 163, 51, 67, 138, 99, 130,
-                    38, 189, 16, 170, 164, 77, 167, 254, 123, 220, 149, 72, 71,
-                    28, 32, 66, 213, 177, 197, 158, 195, 234, 167, 109, 207,
-                    174, 15, 221, 245, 85, 120, 226, 224, 33, 94, 89, 115, 49,
-                ])
-            );
+            // signed by keripy, which hashes with SHA-256 before signing
+            const sig = new Cigar({
+                qb64: '0ICa7YJfyLlgi4AbTo9RU8pVrqsWIYtm6M-1lzP8ccpB0xmJx3RlG-MZbhJU8383PYgnMHOO9xrO0HMidG_Z0J9W',
+            }).raw;
 
             assert.equal(verfer.verify(sig, ser), true);
+            assert.equal(verfer.verify(sig, ser + 'x'), false);
         });
 
         it('should parse qb64', () => {
