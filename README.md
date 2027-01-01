@@ -26,6 +26,8 @@ for inception and rotation events with only the public keys and blake3 hash of t
 The communication protocol between a Signify client and [KERI](https://github.com/WebOfTrust/keri) agent will encode all cryptographic primitives as CESR base64
 encoded strings for the initial implementation. Support for binary CESR can be added in the future.
 
+Requests to KERIA can also be signed with RFC 9421 HTTP Message Signatures, which cover the query and body and bind each response to the request it answers. See [Signing with RFC 9421](docs/rfc9421-signing.md).
+
 ### Environment Setup
 
 The code is built using Typescript and running code locally requires a Mac or Linux OS.

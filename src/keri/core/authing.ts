@@ -17,6 +17,7 @@ import { Siger } from './siger.ts';
 import { Diger } from './diger.ts';
 import { MtrDex } from './matter.ts';
 import { b, d } from './core.ts';
+import { HttpSigPolicy, signRequest, verifyResponse } from './httpsigning.ts';
 
 export abstract class Authenticator {
     protected verfer: Verfer;
@@ -186,6 +187,144 @@ export class SignedHeaderAuthenticator extends Authenticator {
         });
 
         return headers;
+    }
+}
+
+/** Options for {@link HttpSigAuthenticator}. */
+export interface HttpSigAuthenticatorOptions {
+    /** The freshness window for responses. Default profile §6. */
+    policy?: HttpSigPolicy;
+    /**
+     * The current time in seconds since the epoch (not milliseconds), used
+     * for `created` and for response freshness. It must return a finite
+     * number; a fractional value is rounded down to whole seconds for both
+     * (profile §6). Default: the system clock.
+     */
+    clock?: () => number;
+}
+
+/**
+ * Canonical mode: signs requests and verifies responses under the KERI
+ * profile of RFC 9421 (see `httpsigning.ts`).
+ *
+ * `prepare` signs with `keyid` = `local`, the signer's AID, covering
+ * `@method @authority @path @query` and, for a non-empty body,
+ * `content-digest`. It does not use `Signify-Resource` or
+ * `Signify-Timestamp`. `verify` requires the response to be signed in
+ * canonical mode by `remote`, whose key is `verfer`; an unsigned 401 is
+ * refused as `unauthenticated`, and every other failure is an
+ * {@link HttpSigRefusal} carrying the profile's neutral code. Nothing here
+ * retries in legacy mode after a refusal (profile §8).
+ */
+export class HttpSigAuthenticator extends Authenticator {
+    private readonly options: HttpSigAuthenticatorOptions;
+    // The content each prepared request was signed over, so that verify can
+    // bind the response to exactly what was sent.
+    private readonly sentContent = new WeakMap<Request, Uint8Array>();
+
+    /**
+     * @param csig The controller's signer, whose AID `prepare` signs as.
+     * @param verfer The agent's key, which every response must verify under.
+     * @param options The freshness policy and clock.
+     */
+    constructor(
+        csig: Signer,
+        verfer: Verfer,
+        options: HttpSigAuthenticatorOptions = {}
+    ) {
+        super(csig, verfer);
+        this.options = options;
+    }
+
+    /**
+     * Sign a request in canonical mode, adding Content-Digest (for a body),
+     * Signature-Input and Signature to its headers.
+     *
+     * @param request The request, exactly as it will be sent.
+     * @param local The signer's AID, signed as `keyid`.
+     * @param _remote The agent's AID; unused, since a request names only
+     *     its signer.
+     */
+    async prepare(
+        request: Request,
+        local: string,
+        _remote: string
+    ): Promise<Request> {
+        const body = new Uint8Array(await request.clone().arrayBuffer());
+        const fields = signRequest({
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
+            body,
+            signer: this.csig,
+            keyid: local,
+            created: this.created(),
+        });
+        for (const [name, value] of Object.entries(fields)) {
+            request.headers.set(name, value);
+        }
+        this.sentContent.set(request, body);
+        return request;
+    }
+
+    /** `created` from the clock, in whole seconds; undefined for now. */
+    private created(): number | undefined {
+        const clock = this.options.clock;
+        return clock === undefined ? undefined : Math.floor(clock());
+    }
+
+    /**
+     * Verify the response to a request this authenticator prepared, and
+     * return an equivalent response whose body can still be read.
+     *
+     * @param request The Request that `prepare` returned.
+     * @param response The response received for it.
+     * @param _local The controller's AID; unused, since the response is
+     *     bound to the request by its own components.
+     * @param remote The agent's AID, which must have signed the response.
+     */
+    async verify(
+        request: Request,
+        response: Response,
+        _local: string,
+        remote: string
+    ): Promise<Response> {
+        // The exact content prepare signed over: the response is bound to it
+        // (profile §3), so a request this authenticator did not prepare is an
+        // error rather than a request assumed to have had no body.
+        const sent = this.sentContent.get(request);
+        if (sent === undefined) {
+            throw new Error(
+                'HttpSigAuthenticator.verify needs the Request that prepare signed; its content is not known.'
+            );
+        }
+        // Read the body once and hand back a response rebuilt over the same
+        // bytes, rather than teeing it with clone().
+        const bytes = await response.arrayBuffer();
+        const body = new Uint8Array(bytes);
+        await verifyResponse({
+            status: response.status,
+            headers: response.headers,
+            body,
+            request: {
+                method: request.method,
+                url: request.url,
+                headers: request.headers,
+                body: sent,
+            },
+            keyid: remote,
+            resolver: (keyid) => (keyid === remote ? this.verfer : null),
+            policy: this.options.policy,
+            now: this.options.clock,
+        });
+        // A null-body status (204, 205, 304) cannot be constructed with a
+        // body, even an empty one.
+        const nullBody = [204, 205, 304].includes(response.status);
+        return new Response(nullBody ? null : bytes, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+        });
     }
 }
 
